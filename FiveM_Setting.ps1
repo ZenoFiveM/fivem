@@ -26,6 +26,12 @@ $scriptDir = if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "assets"
 $userProfile = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile)
 $myDocuments = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::MyDocuments)
 $localAppData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
+$appData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::ApplicationData)
+
+# Primary FiveM Settings Path (%APPDATA%\CitizenFX\gta5_settings.xml)
+$citizenFxDir = Join-Path $appData "CitizenFX"
+$fivemSettingsFile = Join-Path $citizenFxDir "gta5_settings.xml"
+$fivemOriginalBackup = Join-Path $citizenFxDir "gta5_settings_original_backup.xml"
 
 # Universal GTA V Documents path (Supports both standard Documents and OneDrive Documents)
 $gtavDirDocs = Join-Path $myDocuments "Rockstar Games\GTA V"
@@ -42,6 +48,34 @@ $settingsFile = Join-Path $gtavDir "settings.xml"
 $originalBackup = Join-Path $gtavDir "settings_original_backup.xml"
 $fivemDataDir = Join-Path $localAppData "FiveM\FiveM.app\data"
 $bgImagePath = if ($scriptDir) { Join-Path $scriptDir "assets\bg_fivem.jpg" } else { $null }
+
+function Clear-ReadOnlyAttr([string]$FilePath) {
+    if ($FilePath -and (Test-Path $FilePath)) {
+        try {
+            $attr = [System.IO.File]::GetAttributes($FilePath)
+            if (($attr -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                [System.IO.File]::SetAttributes($FilePath, ($attr -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+            }
+        } catch {}
+    }
+}
+
+function Get-PrimaryGpuFullName {
+    try {
+        $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+        $g = $gpus | Where-Object {
+            $_.Name -match 'NVIDIA|GeForce|RTX|GTX|Radeon RX|Arc' -and $_.Name -notlike '*Virtual*' -and $_.Name -notlike '*Basic*'
+        } | Select-Object -First 1
+        if (-not $g) {
+            $g = $gpus | Where-Object { $_.Name -notlike '*Virtual*' -and $_.Name -notlike '*Basic*' } | Select-Object -First 1
+        }
+        if (-not $g) { $g = $gpus | Select-Object -First 1 }
+        if ($g -and $g.Name) { return $g.Name.Trim() }
+    } catch {}
+    return $null
+}
+
+$script:primaryGpuFullName = Get-PrimaryGpuFullName
 
 # Auto-clean ONLY our script command from PowerShell History (Preserving all other history 100%)
 $ownScriptName = if ($MyInvocation.MyCommand.Name) { $MyInvocation.MyCommand.Name } else { "FiveM_Setting.ps1" }
@@ -87,11 +121,17 @@ function Clear-OwnPowerShellHistory {
 # Clean on startup
 Clear-OwnPowerShellHistory
 
-# Auto backup original on first launch
+# Auto backup original on first launch (Both FiveM CitizenFX and GTA V Documents)
+if (-not (Test-Path $citizenFxDir)) {
+    New-Item -ItemType Directory -Path $citizenFxDir -Force | Out-Null
+}
+if ((Test-Path $fivemSettingsFile) -and (-not (Test-Path $fivemOriginalBackup))) {
+    Copy-Item -Path $fivemSettingsFile -Destination $fivemOriginalBackup -Force
+}
+
 if (-not (Test-Path $gtavDir)) {
     New-Item -ItemType Directory -Path $gtavDir -Force | Out-Null
 }
-
 if ((Test-Path $settingsFile) -and (-not (Test-Path $originalBackup))) {
     Copy-Item -Path $settingsFile -Destination $originalBackup -Force
 }
@@ -100,25 +140,162 @@ if ((Test-Path $settingsFile) -and (-not (Test-Path $originalBackup))) {
 function Get-VideoInfo {
     $w = 1920
     $h = 1080
-    $hz = 144
+    $hz = 60
     try {
         $screen = [System.Windows.Forms.Screen]::PrimaryScreen
         $w = $screen.Bounds.Width
         $h = $screen.Bounds.Height
     } catch {}
+    try {
+        $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.CurrentRefreshRate -gt 0 } | Select-Object -First 1
+        if ($vc -and $vc.CurrentRefreshRate) { $hz = [int]$vc.CurrentRefreshRate }
+    } catch {}
 
-    if (Test-Path $settingsFile) {
-        try {
-            [xml]$xml = Get-Content -Path $settingsFile -Raw
-            if ($xml.Settings.video.ScreenWidth.value) { $w = [int]$xml.Settings.video.ScreenWidth.value }
-            if ($xml.Settings.video.ScreenHeight.value) { $h = [int]$xml.Settings.video.ScreenHeight.value }
-            if ($xml.Settings.video.RefreshRate.value) { $hz = [int]$xml.Settings.video.RefreshRate.value }
-        } catch {}
+    foreach ($probeFile in @($fivemSettingsFile, $settingsFile)) {
+        if ($probeFile -and (Test-Path $probeFile)) {
+            try {
+                [xml]$xml = Get-Content -Path $probeFile -Raw
+                if ($xml.Settings.video.ScreenWidth.value) { $w = [int]$xml.Settings.video.ScreenWidth.value }
+                if ($xml.Settings.video.ScreenHeight.value) { $h = [int]$xml.Settings.video.ScreenHeight.value }
+                if ($xml.Settings.video.RefreshRate.value) { $hz = [int]$xml.Settings.video.RefreshRate.value }
+                break
+            } catch {}
+        }
     }
     return @{ Width = $w; Height = $h; Hz = $hz }
 }
 
-# Function to generate settings XML
+function Set-XmlValueNode {
+    param(
+        [xml]$Doc,
+        [System.Xml.XmlElement]$Parent,
+        [string]$TagName,
+        [string]$Value
+    )
+    $node = $Parent.SelectSingleNode($TagName)
+    if ($null -eq $node) {
+        $node = $Doc.CreateElement($TagName)
+        [void]$Parent.AppendChild($node)
+    }
+    $node.SetAttribute("value", $Value)
+}
+
+function Update-SettingsXmlFile {
+    param(
+        [string]$TargetPath,
+        [string]$BackupPath,
+        [System.Collections.IDictionary]$GraphicValues
+    )
+
+    $dir = Split-Path -Parent $TargetPath
+    if (-not (Test-Path $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    if ($BackupPath -and (Test-Path $TargetPath) -and (-not (Test-Path $BackupPath))) {
+        Copy-Item -Path $TargetPath -Destination $BackupPath -Force
+    }
+
+    Clear-ReadOnlyAttr $TargetPath
+
+    [xml]$doc = $null
+    if (Test-Path $TargetPath) {
+        try {
+            $rawContent = [System.IO.File]::ReadAllText($TargetPath)
+            $tmpDoc = New-Object System.Xml.XmlDocument
+            $tmpDoc.PreserveWhitespace = $false
+            $tmpDoc.LoadXml($rawContent)
+            if ($tmpDoc.Settings) {
+                $doc = $tmpDoc
+            }
+        } catch {
+            $doc = $null
+        }
+    }
+
+    if ($null -eq $doc) {
+        $v = Get-VideoInfo
+        $gpuDescXml = if ($script:primaryGpuFullName) {
+            $escapedGpu = [System.Security.SecurityElement]::Escape($script:primaryGpuFullName)
+            "  <VideoCardDescription>$escapedGpu</VideoCardDescription>`r`n"
+        } else { "" }
+
+        $templateXml = @"
+<?xml version="1.0" encoding="UTF-8"?>
+<Settings>
+  <version value="27" />
+  <configSource>SMC_AUTO</configSource>
+  <graphics>
+    <DX_Version value="2" />
+  </graphics>
+  <system>
+    <numBytesPerReplayBlock value="9000000" />
+    <numReplayBlocks value="30" />
+    <maxSizeOfStreamingReplay value="1024" />
+    <maxFileStoreSize value="65536" />
+  </system>
+  <audio>
+    <Audio3d value="true" />
+  </audio>
+  <video>
+    <AdapterIndex value="0" />
+    <OutputIndex value="0" />
+    <ScreenWidth value="$($v.Width)" />
+    <ScreenHeight value="$($v.Height)" />
+    <RefreshRate value="$($v.Hz)" />
+    <Windowed value="0" />
+    <VSync value="0" />
+    <Stereo value="0" />
+    <Convergence value="0.100000" />
+    <Separation value="1.000000" />
+    <PauseOnFocusLoss value="0" />
+    <AspectRatio value="0" />
+  </video>
+$gpuDescXml</Settings>
+"@
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.LoadXml($templateXml)
+    }
+
+    $root = $doc.Settings
+    $gfx = $root.SelectSingleNode("graphics")
+    if ($null -eq $gfx) {
+        $gfx = $doc.CreateElement("graphics")
+        [void]$root.AppendChild($gfx)
+    }
+
+    # Remove legacy/invalid tag from older script versions if present
+    $oldBadNode = $gfx.SelectSingleNode("Shadow_DisableScreenSize")
+    if ($oldBadNode) { [void]$gfx.RemoveChild($oldBadNode) }
+
+    foreach ($key in $GraphicValues.Keys) {
+        Set-XmlValueNode -Doc $doc -Parent $gfx -TagName $key -Value ([string]$GraphicValues[$key])
+    }
+
+    # Ensure VideoCardDescription exists so FiveM / GTA V never resets settings on launch
+    $gpuNode = $root.SelectSingleNode("VideoCardDescription")
+    if ($null -eq $gpuNode -and $script:primaryGpuFullName) {
+        $gpuNode = $doc.CreateElement("VideoCardDescription")
+        $gpuNode.InnerText = $script:primaryGpuFullName
+        [void]$root.AppendChild($gpuNode)
+    }
+
+    # Write UTF-8 WITHOUT BOM (Required by FiveM / GTA V RAGE XML parser)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $xmlSettings = New-Object System.Xml.XmlWriterSettings
+    $xmlSettings.Encoding = $utf8NoBom
+    $xmlSettings.Indent = $true
+    $xmlSettings.IndentChars = "  "
+    $xmlSettings.NewLineChars = "`r`n"
+
+    $writer = [System.Xml.XmlWriter]::Create($TargetPath, $xmlSettings)
+    try {
+        $doc.Save($writer)
+    } finally {
+        $writer.Close()
+    }
+}
+
+# Function to apply graphic preset to FiveM (CitizenFX) and GTA V settings XMLs
 function Set-GameSetting {
     param(
         [int]$Texture = 0,
@@ -132,83 +309,114 @@ function Set-GameSetting {
         [int]$SoftShadows = 0,
         [int]$Tessellation = 0,
         [int]$Particles = 0,
-        [int]$Water = 0
+        [int]$Water = 0,
+        [int]$Grass = 0,
+        [int]$MSAA = 0,
+        [string]$FXAA = "false",
+        [double]$LodBias = 0.0
     )
 
-    $v = Get-VideoInfo
-    $w = $v.Width
-    $h = $v.Height
-    $hz = $v.Hz
+    # Warn if FiveM or GTA V is currently running (closing the game overwrites gta5_settings.xml)
+    $runningGame = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(FiveM|GTA5)' } | Select-Object -First 1
+    if ($runningGame) {
+        $ans = [System.Windows.Forms.MessageBox]::Show(
+            (_U "4LiV4Lij4Lin4LiI4Lie4Lia4Lin4LmI4LiyIEZpdmVNIOC4q+C4o+C4t+C4rSBHVEEgViDguIHguLPguKXguLHguIfguYDguJvguLTguJTguYPguIrguYnguIfguLLguJnguK3guKLguLnguYghCuC4q+C4suC4geC4m+C4o+C4seC4muC4leC4seC5ieC4h+C4hOC5iOC4suC4leC4reC4meC5gOC4m+C4tOC4lOC5gOC4geC4oSDguYDguKHguLfguYjguK3guJvguLTguJTguYDguIHguKHguJXguLHguKfguYDguIHguKHguIjguLDguJrguLHguJnguJfguLbguIHguITguYjguLLguYDguJTguLTguKHguJfguLHguJrguIHguKXguLHguJrguITguLfguJkKCuC5geC4meC4sOC4meC4s+C5g+C4q+C5ieC4geC4lCBObyDguYHguKXguYnguKfguJvguLTguJTguYDguIHguKHguIHguYjguK3guJnguJvguKPguLHguJrguJXguLHguYnguIfguITguYjguLIK4LiV4LmJ4Lit4LiH4LiB4Liy4Lij4LiU4Liz4LmA4LiZ4Li04LiZ4LiB4Liy4Lij4LiV4LmI4Lit4LmA4Lil4Lii4Lir4Lij4Li34Lit4LmE4Lih4LmIPw=="),
+            (_U "4LmB4LiI4LmJ4LiH4LmA4LiV4Li34Lit4LiZOiBGaXZlTSDguIHguLPguKXguLHguIfguYDguJvguLTguJTguK3guKLguLnguYg="),
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning
+        )
+        if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) {
+            return $false
+        }
+    }
 
-    $shadowDist = if ($Shadow -eq 0) { "0.000000" } else { "0.800000" }
-    $shadowDisableScreen = if ($Shadow -eq 0) { "0.050000" } else { "0.000000" }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $distStr = $DistScale.ToString("0.000000", $inv)
+    $lodBiasStr = $LodBias.ToString("0.000000", $inv)
+    $shadowDist = if ($Shadow -eq 0) { "0.000000" } elseif ($Shadow -eq 1) { "0.800000" } else { "1.000000" }
     $longShadows = if ($Shadow -ge 2) { "true" } else { "false" }
+    $ultraShadows = if ($Shadow -ge 2) { "true" } else { "false" }
+    $particleShadows = if ($Shadow -ge 1) { "true" } else { "false" }
+    $fogVolumes = if ($PostFX -ge 2) { "true" } else { "false" }
+    $shaderSsa = if ($Shader -ge 1) { "true" } else { "false" }
+    $reflMipBlur = if ($Reflection -ge 1) { "true" } else { "false" }
 
-    $xml = @"
-<?xml version="1.0" encoding="UTF-8"?>
+    $graphicValues = [ordered]@{
+        Tessellation = $Tessellation
+        LodScale = $distStr
+        PedLodBias = $lodBiasStr
+        VehicleLodBias = $lodBiasStr
+        ShadowQuality = $Shadow
+        ReflectionQuality = $Reflection
+        ReflectionMSAA = 0
+        SSAO = $SSAO
+        AnisotropicFiltering = $Anisotropic
+        MSAA = $MSAA
+        TextureQuality = $Texture
+        ParticleQuality = $Particles
+        WaterQuality = $Water
+        GrassQuality = $Grass
+        ShaderQuality = $Shader
+        Shadow_SoftShadows = $SoftShadows
+        UltraShadows_Enabled = $ultraShadows
+        Shadow_ParticleShadows = $particleShadows
+        Shadow_Distance = $shadowDist
+        Shadow_LongShadows = $longShadows
+        Shadow_SplitZStart = "0.930000"
+        Shadow_SplitZEnd = "0.890000"
+        Shadow_aircraftExpWeight = "0.990000"
+        Shadow_DisableScreenSizeCheck = "false"
+        Reflection_MipBlur = $reflMipBlur
+        FXAA_Enabled = $FXAA
+        TXAA_Enabled = "false"
+        Lighting_FogVolumes = $fogVolumes
+        Shader_SSA = $shaderSsa
+        CityDensity = $distStr
+        PedVarietyMultiplier = $distStr
+        VehicleVarietyMultiplier = $distStr
+        PostFX = $PostFX
+        DoF = "false"
+        HdStreamingInFlight = "false"
+        MaxLodScale = $distStr
+        MotionBlurStrength = "0.000000"
+    }
 
-<Settings>
-  <version value="27" />
-  <lang value="en-US" />
-  <video>
-    <AdapterIndex value="0" />
-    <OutputIndex value="0" />
-    <ScreenWidth value="$w" />
-    <ScreenHeight value="$h" />
-    <RefreshRate value="$hz" />
-    <Windowed value="0" />
-    <VSync value="0" />
-    <Stereo value="0" />
-    <Convergence value="1.500000" />
-    <Separation value="1.000000" />
-    <PauseOnFocusLoss value="0" />
-    <AspectRatio value="0" />
-  </video>
-  <graphics>
-    <TextureQuality value="$Texture" />
-    <ShaderQuality value="$Shader" />
-    <ShadowQuality value="$Shadow" />
-    <ReflectionQuality value="$Reflection" />
-    <ReflectionMSAA value="0" />
-    <SSAO value="$SSAO" />
-    <AnisotropicFiltering value="$Anisotropic" />
-    <PedVarietyMultiplier value="$DistScale" />
-    <VehicleVarietyMultiplier value="$DistScale" />
-    <Shadow_SoftShadows value="$SoftShadows" />
-    <PostFX value="$PostFX" />
-    <DoF value="false" />
-    <HdStreamingInFlight value="false" />
-    <MaxLodScale value="$DistScale" />
-    <MotionBlurStrength value="0.000000" />
-    <ParticleQuality value="$Particles" />
-    <WaterQuality value="$Water" />
-    <GrassQuality value="0" />
-    <CoronasIntensity value="1.000000" />
-    <WaterReflection value="0" />
-    <FogIntensity value="0.000000" />
-    <WaterFog value="0" />
-    <WaterEffects value="0" />
-    <Shadow_Distance value="$shadowDist" />
-    <Shadow_LongShadows value="$longShadows" />
-    <Shadow_SplitZStart value="0.930000" />
-    <Shadow_SplitZEnd value="0.890000" />
-    <Shadow_aircraftExpWeight value="0.990000" />
-    <Shadow_DisableScreenSize value="$shadowDisableScreen" />
-    <Tessellation value="$Tessellation" />
-    <LodScale value="$DistScale" />
-  </graphics>
-  <system>
-    <SystemConfig value="0" />
-    <PedLodBias value="0.000000" />
-    <VehicleLodBias value="0.000000" />
-  </system>
-  <audio>
-    <Audio3d value="false" />
-  </audio>
-</Settings>
-"@
+    # Build deduplicated list of ALL settings targets (FiveM primary + GTA V Documents / OneDrive)
+    $targets = New-Object System.Collections.ArrayList
+    [void]$targets.Add(@{ Path = $fivemSettingsFile; Backup = $fivemOriginalBackup })
+    [void]$targets.Add(@{ Path = $settingsFile; Backup = $originalBackup })
 
-    [System.IO.File]::WriteAllText($settingsFile, $xml, [System.Text.Encoding]::UTF8)
+    $altDocsFile = Join-Path $gtavDirDocs "settings.xml"
+    $altProfileFile = Join-Path $gtavDirProfile "settings.xml"
+    if ($altDocsFile -ne $settingsFile -and (Test-Path $gtavDirDocs)) {
+        [void]$targets.Add(@{ Path = $altDocsFile; Backup = (Join-Path $gtavDirDocs "settings_original_backup.xml") })
+    }
+    if ($altProfileFile -ne $settingsFile -and $altProfileFile -ne $altDocsFile -and (Test-Path $gtavDirProfile)) {
+        [void]$targets.Add(@{ Path = $altProfileFile; Backup = (Join-Path $gtavDirProfile "settings_original_backup.xml") })
+    }
+
+    $updatedCount = 0
+    $lastError = $null
+    foreach ($t in $targets) {
+        try {
+            Update-SettingsXmlFile -TargetPath $t.Path -BackupPath $t.Backup -GraphicValues $graphicValues
+            $updatedCount++
+        } catch {
+            $lastError = $_.Exception.Message
+        }
+    }
+
+    if ($updatedCount -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show(
+            ((_U "4LmE4Lih4LmI4Liq4Liy4Lih4Liy4Lij4LiW4Lia4Lix4LiZ4LiX4Li24LiB4LmE4Lif4Lil4LmM4LiV4Lix4LmJ4LiH4LiE4LmI4Liy4LmA4LiB4Lih4LmE4LiU4LmJIOC4geC4o+C4uOC4k+C4suC4leC4o+C4p+C4iOC4quC4reC4muC4quC4tOC4l+C4mOC4tOC5jOC5guC4n+C4peC5gOC4lOC4reC4o+C5jOC4q+C4o+C4t+C4reC4m+C4tOC4lCBDb250cm9sbGVkIEZvbGRlciBBY2Nlc3M6Cg==") + $lastError),
+            (_U "4Lia4Lix4LiZ4LiX4Li24LiB4LiV4Lix4LmJ4LiH4LiE4LmI4Liy4LmE4Lih4LmI4Liq4Liz4LmA4Lij4LmH4LiI"),
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        )
+        return $false
+    }
+
+    return $true
 }
 
 # XAML Definition: Concept 3 Sci-Fi Rounded 3D Bevel (better-ui Concentric Radii) with Circulating Neon Beam
@@ -781,36 +989,50 @@ foreach ($btn in $interactiveButtons) {
 
 # Click Events
 $btnLow.Add_Click({
-    Set-GameSetting -Texture 0 -Shader 0 -Shadow 0 -Reflection 0 -SSAO 0 -Anisotropic 0 -DistScale 0.0 -PostFX 0 -SoftShadows 0 -Tessellation 0 -Particles 0 -Water 0
-    $txtCurrent.Text = (_U "TE9XICjguJTguLHguJkgRlBTIOC4quC4ueC4h+C4quC4uOC4lCk=")
-    $txtCurrent.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#4ade80")
-    [System.Windows.Forms.MessageBox]::Show((_U "4LiV4Lix4LmJ4LiH4LiE4LmI4LiyIFtMT1ddIOC5gOC4o+C4teC4ouC4muC4o+C5ieC4reC4ouC5geC4peC5ieC4pyEKKOC4m+C4tOC4lOC5gOC4h+C4siAvIOC4peC4lCBEcmF3IERpc3RhbmNlIC8g4LiU4Lix4LiZIEZQUyDguKrguLnguIfguKrguLjguJQpCuC4quC4suC4oeC4suC4o+C4luC5gOC4guC5ieC4suC5gOC4geC4oSBGaXZlTSDguYTguJTguYnguJfguLHguJnguJfguLU="), (_U "4Liq4Liz4LmA4Lij4LmH4LiI"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    if (Set-GameSetting -Texture 0 -Shader 0 -Shadow 0 -Reflection 0 -SSAO 0 -Anisotropic 0 -DistScale 0.0 -PostFX 0 -SoftShadows 0 -Tessellation 0 -Particles 0 -Water 0 -Grass 0 -MSAA 0 -FXAA "false" -LodBias -0.5) {
+        $txtCurrent.Text = (_U "TE9XICjguJTguLHguJkgRlBTIOC4quC4ueC4h+C4quC4uOC4lCk=")
+        $txtCurrent.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#4ade80")
+        [System.Windows.Forms.MessageBox]::Show((_U "4LiV4Lix4LmJ4LiH4LiE4LmI4LiyIFtMT1ddIOC5gOC4o+C4teC4ouC4muC4o+C5ieC4reC4ouC5geC4peC5ieC4pyEKKOC4m+C4tOC4lOC5gOC4h+C4siAvIOC4peC4lCBEcmF3IERpc3RhbmNlIC8g4LiU4Lix4LiZIEZQUyDguKrguLnguIfguKrguLjguJQpCuC4quC4suC4oeC4suC4o+C4luC5gOC4guC5ieC4suC5gOC4geC4oSBGaXZlTSDguYTguJTguYnguJfguLHguJnguJfguLU="), (_U "4Liq4Liz4LmA4Lij4LmH4LiI"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    }
 })
 
 $btnNormal.Add_Click({
-    Set-GameSetting -Texture 0 -Shader 0 -Shadow 1 -Reflection 0 -SSAO 0 -Anisotropic 2 -DistScale 0.25 -PostFX 0 -SoftShadows 1 -Tessellation 0 -Particles 0 -Water 0
-    $txtCurrent.Text = (_U "Tk9STUFMICjguKDguLLguJ7guJvguLLguJnguIHguKXguLLguIcp")
-    $txtCurrent.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#34d399")
-    [System.Windows.Forms.MessageBox]::Show((_U "4LiV4Lix4LmJ4LiH4LiE4LmI4LiyIFtOT1JNQUxdIOC5gOC4o+C4teC4ouC4muC4o+C5ieC4reC4ouC5geC4peC5ieC4pyEKKOC4oOC4suC4nuC4m+C4suC4meC4geC4peC4suC4hyDguKXguLfguYjguJnguYTguKvguKUg4Lig4Liy4Lie4LmE4Lih4LmI4LiU4Lij4Lit4Lib4LmA4LiB4Li04LiZ4LmE4LibKQrguKrguLLguKHguLLguKPguJbguYDguILguYnguLLguYDguIHguKEgRml2ZU0g4LmE4LiU4LmJ4LiX4Lix4LiZ4LiX4Li1"), (_U "4Liq4Liz4LmA4Lij4LmH4LiI"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    if (Set-GameSetting -Texture 0 -Shader 0 -Shadow 1 -Reflection 0 -SSAO 0 -Anisotropic 2 -DistScale 0.25 -PostFX 0 -SoftShadows 1 -Tessellation 0 -Particles 0 -Water 0 -Grass 0 -MSAA 0 -FXAA "false" -LodBias 0.0) {
+        $txtCurrent.Text = (_U "Tk9STUFMICjguKDguLLguJ7guJvguLLguJnguIHguKXguLLguIcp")
+        $txtCurrent.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#34d399")
+        [System.Windows.Forms.MessageBox]::Show((_U "4LiV4Lix4LmJ4LiH4LiE4LmI4LiyIFtOT1JNQUxdIOC5gOC4o+C4teC4ouC4muC4o+C5ieC4reC4ouC5geC4peC5ieC4pyEKKOC4oOC4suC4nuC4m+C4suC4meC4geC4peC4suC4hyDguKXguLfguYjguJnguYTguKvguKUg4Lig4Liy4Lie4LmE4Lih4LmI4LiU4Lij4Lit4Lib4LmA4LiB4Li04LiZ4LmE4LibKQrguKrguLLguKHguLLguKPguJbguYDguILguYnguLLguYDguIHguKEgRml2ZU0g4LmE4LiU4LmJ4LiX4Lix4LiZ4LiX4Li1"), (_U "4Liq4Liz4LmA4Lij4LmH4LiI"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    }
 })
 
 $btnHigh.Add_Click({
-    Set-GameSetting -Texture 1 -Shader 1 -Shadow 1 -Reflection 1 -SSAO 1 -Anisotropic 8 -DistScale 0.5 -PostFX 1 -SoftShadows 1 -Tessellation 0 -Particles 1 -Water 1
-    $txtCurrent.Text = (_U "SElHSCAo4Lig4Liy4Lie4Liq4Lin4LiiIOC4hOC4oeC4iuC4seC4lCk=")
-    $txtCurrent.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#2dd4bf")
-    [System.Windows.Forms.MessageBox]::Show((_U "4LiV4Lix4LmJ4LiH4LiE4LmI4LiyIFtISUdIXSDguYDguKPguLXguKLguJrguKPguYnguK3guKLguYHguKXguYnguKchCijguKDguLLguJ7guITguKHguIrguLHguJTguKrguKfguKLguIfguLLguKEg4LmB4Lil4Liw4Lii4Lix4LiH4LiE4LiH4LiE4Lin4Liy4Lih4Lil4Li34LmI4LiZ4LmE4Lir4LilKQrguKrguLLguKHguLLguKPguJbguYDguILguYnguLLguYDguIHguKEgRml2ZU0g4LmE4LiU4LmJ4LiX4Lix4LiZ4LiX4Li1"), (_U "4Liq4Liz4LmA4Lij4LmH4LiI"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    if (Set-GameSetting -Texture 1 -Shader 1 -Shadow 1 -Reflection 1 -SSAO 1 -Anisotropic 8 -DistScale 0.5 -PostFX 1 -SoftShadows 1 -Tessellation 0 -Particles 1 -Water 1 -Grass 1 -MSAA 0 -FXAA "true" -LodBias 0.0) {
+        $txtCurrent.Text = (_U "SElHSCAo4Lig4Liy4Lie4Liq4Lin4LiiIOC4hOC4oeC4iuC4seC4lCk=")
+        $txtCurrent.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#2dd4bf")
+        [System.Windows.Forms.MessageBox]::Show((_U "4LiV4Lix4LmJ4LiH4LiE4LmI4LiyIFtISUdIXSDguYDguKPguLXguKLguJrguKPguYnguK3guKLguYHguKXguYnguKchCijguKDguLLguJ7guITguKHguIrguLHguJTguKrguKfguKLguIfguLLguKEg4LmB4Lil4Liw4Lii4Lix4LiH4LiE4LiH4LiE4Lin4Liy4Lih4Lil4Li34LmI4LiZ4LmE4Lir4LilKQrguKrguLLguKHguLLguKPguJbguYDguILguYnguLLguYDguIHguKEgRml2ZU0g4LmE4LiU4LmJ4LiX4Lix4LiZ4LiX4Li1"), (_U "4Liq4Liz4LmA4Lij4LmH4LiI"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    }
 })
 
 $btnVeryHigh.Add_Click({
-    Set-GameSetting -Texture 2 -Shader 2 -Shadow 2 -Reflection 2 -SSAO 2 -Anisotropic 16 -DistScale 1.0 -PostFX 2 -SoftShadows 2 -Tessellation 2 -Particles 2 -Water 2
-    $txtCurrent.Text = (_U "VkVSWSBISUdIICjguKDguLLguJ7guKrguKfguKLguKrguLjguJQp")
-    $txtCurrent.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#a7f3d0")
-    [System.Windows.Forms.MessageBox]::Show((_U "4LiV4Lix4LmJ4LiH4LiE4LmI4LiyIFtWRVJZIEhJR0hdIOC5gOC4o+C4teC4ouC4muC4o+C5ieC4reC4ouC5geC4peC5ieC4pyEKKOC4oOC4suC4nuC4quC4p+C4ouC4h+C4suC4oeC4quC4ueC4h+C4quC4uOC4lCDguKPguLLguKLguKXguLDguYDguK3guLXguKLguJTguIjguLHguJTguYDguJXguYfguKEpCuC4quC4suC4oeC4suC4o+C4luC5gOC4guC5ieC4suC5gOC4geC4oSBGaXZlTSDguYTguJTguYnguJfguLHguJnguJfguLU="), (_U "4Liq4Liz4LmA4Lij4LmH4LiI"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    if (Set-GameSetting -Texture 2 -Shader 2 -Shadow 2 -Reflection 2 -SSAO 2 -Anisotropic 16 -DistScale 1.0 -PostFX 2 -SoftShadows 2 -Tessellation 2 -Particles 2 -Water 2 -Grass 2 -MSAA 2 -FXAA "true" -LodBias 0.0) {
+        $txtCurrent.Text = (_U "VkVSWSBISUdIICjguKDguLLguJ7guKrguKfguKLguKrguLjguJQp")
+        $txtCurrent.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#a7f3d0")
+        [System.Windows.Forms.MessageBox]::Show((_U "4LiV4Lix4LmJ4LiH4LiE4LmI4LiyIFtWRVJZIEhJR0hdIOC5gOC4o+C4teC4ouC4muC4o+C5ieC4reC4ouC5geC4peC5ieC4pyEKKOC4oOC4suC4nuC4quC4p+C4ouC4h+C4suC4oeC4quC4ueC4h+C4quC4uOC4lCDguKPguLLguKLguKXguLDguYDguK3guLXguKLguJTguIjguLHguJTguYDguJXguYfguKEpCuC4quC4suC4oeC4suC4o+C4luC5gOC4guC5ieC4suC5gOC4geC4oSBGaXZlTSDguYTguJTguYnguJfguLHguJnguJfguLU="), (_U "4Liq4Liz4LmA4Lij4LmH4LiI"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    }
 })
 
 $btnReset.Add_Click({
+    $restoredAny = $false
+    if (Test-Path $fivemOriginalBackup) {
+        Clear-ReadOnlyAttr $fivemSettingsFile
+        Copy-Item -Path $fivemOriginalBackup -Destination $fivemSettingsFile -Force
+        $restoredAny = $true
+    }
     if (Test-Path $originalBackup) {
+        Clear-ReadOnlyAttr $settingsFile
         Copy-Item -Path $originalBackup -Destination $settingsFile -Force
+        $restoredAny = $true
+    }
+    if ($restoredAny) {
         $txtCurrent.Text = (_U "UkVTVE9SRUQgKOC4hOC5iOC4suC4lOC4seC5ieC4h+C5gOC4lOC4tOC4oSk=")
         $txtCurrent.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#7dd3fc")
         [System.Windows.Forms.MessageBox]::Show((_U "4LiB4Li54LmJ4LiE4Li34LiZ4LiB4Liy4Lij4LiV4Lix4LmJ4LiH4LiE4LmI4Liy4LmA4LiU4Li04LihIChPcmlnaW5hbCBTZXR0aW5ncykg4Liq4Liz4LmA4Lij4LmH4LiI4LmB4Lil4LmJ4LinIQ=="), (_U "4Liq4Liz4LmA4Lij4LmH4LiI"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
